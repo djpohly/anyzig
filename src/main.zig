@@ -875,16 +875,61 @@ fn makeOfficialUrl(arena: Allocator, semantic_version: SemanticVersion) Download
     };
 }
 
+fn getZlsVersionUrl(
+    arena: Allocator,
+    app_data_path: []const u8,
+    semantic_version: SemanticVersion,
+) !DownloadUrl {
+    const version_component: std.Uri.Component = .{
+        .raw = try std.fmt.allocPrint(arena, "{any}", .{ semantic_version }),
+    };
+    defer arena.free(version_component.raw);
+
+    const info_url = try std.fmt.allocPrint(
+        arena,
+        "https://releases.zigtools.org/v1/zls/select-version?zig_version={%}&compatibility=only-runtime",
+        .{ version_component },
+    );
+    defer arena.free(info_url);
+
+    const uri = std.Uri.parse(info_url) catch unreachable;
+    const info_path = try std.fs.path.join(arena, &.{ app_data_path, "select-version.json" });
+    defer arena.free(info_path);
+    try fetchFile(arena, info_url, uri, info_path);
+    const info_content = blk: {
+        // since we just downloaded the file, this should always succeed now
+        const file = try std.fs.cwd().openFile(info_path, .{});
+        defer file.close();
+        break :blk try file.readToEndAlloc(arena, std.math.maxInt(usize));
+    };
+    defer arena.free(info_content);
+
+    const root = std.json.parseFromSlice(std.json.Value, arena, info_content, .{
+        .allocate = .alloc_if_needed,
+    }) catch |e| std.debug.panic(
+        "failed to parse download index 'select-version.json' as JSON with {s}",
+        .{ @errorName(e) },
+    );
+    defer root.deinit();
+
+    const arch_os_obj = root.value.object.get(arch_os) orelse std.debug.panic(
+        "zls index does not contain an entry for arch-os '{s}'",
+        .{ arch_os },
+    );
+    const fetch_url = arch_os_obj.object.get("tarball") orelse std.debug.panic(
+        "download index 'select-version.json' arch-os '{s}' is missing the 'tarball' property",
+        .{ arch_os },
+    );
+
+    return .initOfficial(try arena.dupe(u8, fetch_url.string));
+}
+
 fn getVersionUrl(
     arena: Allocator,
     app_data_path: []const u8,
     semantic_version: SemanticVersion,
 ) !DownloadUrl {
-    if (build_options.exe == .zls) return DownloadUrl.initOfficial(std.fmt.allocPrint(
-        arena,
-        "https://builds.zigtools.org/zls-{s}-{}.{s}",
-        .{ os_arch, semantic_version, archive_ext },
-    ) catch |e| oom(e));
+    if (build_options.exe == .zls) return getZlsVersionUrl(arena, app_data_path, semantic_version);
 
     if (!isMachVersion(semantic_version)) return makeOfficialUrl(arena, semantic_version);
 
